@@ -25,7 +25,7 @@ const PORT = process.env.PORT || 3000;
 // --- Конфигурация MQTT ---
 const MQTT_HOST = '192.168.15.138';
 const MQTT_TOPIC_SONOFF = 'sonoff4ch';
-const MQTT_TOPIC_LED = 'sonoff_l1';
+const MQTT_TOPIC_LED = 'Sonoff_l1';
 
 // --- Конфигурация eWeLink ---
 const EWELINK_APP_ID = process.env.EWELINK_APP_ID || 'Kh6th5xrkBgAgI5Jj17TBn9R3WjAE7CF';
