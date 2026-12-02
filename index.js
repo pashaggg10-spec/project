@@ -14,7 +14,6 @@ import dotenv from 'dotenv';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Загружаем настройки из static.env
 dotenv.config({ path: path.resolve(__dirname, 'static.env') });
 
 const app = express();
@@ -26,7 +25,7 @@ const PORT = process.env.PORT || 3000;
 // --- Конфигурация MQTT ---
 const MQTT_HOST = '192.168.15.138';
 const MQTT_TOPIC_SONOFF = 'sonoff4ch';
-const MQTT_TOPIC_LED = 'sonoff_l1'; // Новое имя для LED-ленты
+const MQTT_TOPIC_LED = 'sonoff_l1';
 
 // --- Конфигурация eWeLink ---
 const EWELINK_APP_ID = process.env.EWELINK_APP_ID || 'Kh6th5xrkBgAgI5Jj17TBn9R3WjAE7CF';
@@ -66,7 +65,7 @@ const systemState = {
     lastUpdate: Date.now(),
 };
 
-// --- Инициализация GPIO (через pigpio) ---
+// --- Инициализация GPIO ---
 let motionSensor;
 let lightSensor;
 
@@ -107,13 +106,9 @@ const mqttClient = mqtt.connect(`mqtt://${MQTT_HOST}:1883`);
 
 mqttClient.on('connect', () => {
     console.log('[MQTT] Подключено к брокеру', MQTT_HOST);
-    
-    // Подписки для реле 4CH
     mqttClient.subscribe(`stat/${MQTT_TOPIC_SONOFF}/POWER1`);
     mqttClient.subscribe(`stat/${MQTT_TOPIC_SONOFF}/POWER2`);
     mqttClient.subscribe(`stat/${MQTT_TOPIC_SONOFF}/POWER3`);
-    
-    // Подписка для LED-ленты
     mqttClient.subscribe(`tele/${MQTT_TOPIC_LED}/STATE`);
 });
 
@@ -121,23 +116,17 @@ mqttClient.on('message', (topic, message) => {
     const msg = message.toString();
     let changed = false;
 
-    // Обработка 4CH
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER1`) { systemState.fan = (msg === 'ON'); changed = true; }
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER2`) { systemState.lamp1 = (msg === 'ON'); changed = true; }
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER3`) { systemState.lamp2 = (msg === 'ON'); changed = true; }
     
-    // Обработка LED-ленты
     if (topic === `tele/${MQTT_TOPIC_LED}/STATE`) {
         try {
             const data = JSON.parse(msg);
-            
-            // Обновляем статус питания
             if (data.POWER !== undefined) {
                 systemState.rgbPower = (data.POWER === 'ON');
                 changed = true;
             }
-            
-            // Обновляем цвет, если он есть в сообщении
             if (data.Color) {
                 const newColor = data.Color.startsWith('#') ? data.Color : '#' + data.Color;
                 if (systemState.rgbColor !== newColor) {
@@ -153,7 +142,7 @@ mqttClient.on('message', (topic, message) => {
 
 mqttClient.on('error', (err) => console.error('[MQTT] Ошибка:', err.message));
 
-// --- Авторизация eWeLink через OAuth 2.0 ---
+// --- Авторизация eWeLink (OAuth 2.0) ---
 async function generateLoginUrl() {
     try {
         console.log('\n=============================================================');
@@ -201,7 +190,8 @@ app.get('/oauth/callback', async (req, res) => {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/json',
-                'Authorization': `Sign ${sign}`
+                'Authorization': `Sign ${sign}`,
+                'X-CK-Appid': EWELINK_APP_ID // Исправление ошибки 400
             },
             body: bodyString
         });
@@ -252,18 +242,14 @@ async function connectEwelinkWebSocket(tokenData) {
             const params = msg.params;
             let changed = false;
 
-            // Датчик двери
             if (params.door !== undefined) { systemState.door = (params.door === 1 || params.door === 'on'); changed = true; }
             else if (params.contact !== undefined) { systemState.door = (params.contact === 1 || params.contact === 'on'); changed = true; }
 
-            // Датчик температуры
             if (params.temperature !== undefined) { systemState.temperature = params.temperature; changed = true; }
             else if (params.currentTemperature !== undefined) { systemState.temperature = params.currentTemperature; changed = true; }
 
-            // Датчик дыма (если придет из eWeLink)
             if (params.smoke !== undefined) { systemState.smoke = params.smoke; changed = true; }
 
-            // Замок (если придет из eWeLink)
             if (params.state !== undefined) { systemState.lock = (String(params.state).toUpperCase() === 'UNLOCK'); changed = true; }
             else if (params.lock !== undefined) { systemState.lock = (params.lock === 1 || params.lock === 'on'); changed = true; }
 
@@ -320,7 +306,6 @@ wss.on('connection', (ws) => {
                 case 'TOGGLE_LAMP_2': handleChannelToggle(3, systemState.lamp2); break;
                 case 'TOGGLE_FAN': handleChannelToggle(1, systemState.fan); break;
                 
-                // Управление LED-лентой
                 case 'TOGGLE_RGB': 
                     const newState = systemState.rgbPower ? 'OFF' : 'ON';
                     mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/POWER`, newState); 
@@ -356,7 +341,6 @@ wss.on('connection', (ws) => {
     });
 });
 
-// --- Reaper для мертвых клиентов ---
 setInterval(() => {
     wss.clients.forEach((ws) => {
         if (ws.isAlive === false) return ws.terminate();
@@ -365,14 +349,12 @@ setInterval(() => {
     });
 }, 30000);
 
-// --- Запуск сервера ---
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] IoT Dashboard запущен. Локально: http://localhost:${PORT}`);
     initGpio();
     generateLoginUrl(); 
 });
 
-// --- Очистка при выключении ---
 function cleanup() {
     console.log('\n[Server] Очистка ресурсов...');
     try {
