@@ -14,6 +14,7 @@ import dotenv from 'dotenv';
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
+// Загружаем настройки из static.env
 dotenv.config({ path: path.resolve(__dirname, 'static.env') });
 
 const app = express();
@@ -25,8 +26,7 @@ const PORT = process.env.PORT || 3000;
 // --- Конфигурация MQTT ---
 const MQTT_HOST = '192.168.15.138';
 const MQTT_TOPIC_SONOFF = 'sonoff4ch';
-const MQTT_TOPIC_RGB = 'rgb_strip';
-const MQTT_TOPIC_LOCK = 'smart_lock';
+const MQTT_TOPIC_LED = 'sonoff_l1'; // Новое имя для LED-ленты
 
 // --- Конфигурация eWeLink ---
 const EWELINK_APP_ID = process.env.EWELINK_APP_ID || 'Kh6th5xrkBgAgI5Jj17TBn9R3WjAE7CF';
@@ -67,25 +67,25 @@ const systemState = {
 };
 
 // --- Инициализация GPIO (через pigpio) ---
+let motionSensor;
+let lightSensor;
+
 function initGpio() {
-    console.log('[GPIO] Инициализация датчиков через pigpio (alert-метод)...');
+    console.log('[GPIO] Инициализация датчиков через pigpio...');
 
     try {
-        // Настраиваем пин движения как вход с подтяжкой к земле
-        const motionSensor = new Gpio(PIN_MOTION, {
+        motionSensor = new Gpio(PIN_MOTION, {
             mode: Gpio.INPUT,
             pullUpDown: Gpio.PUD_DOWN
         });
 
-        // Используем метод 'alert' вместо 'interrupt'
         motionSensor.on('alert', (level) => {
             systemState.motion = (level === 1);
             console.log(`[GPIO] Датчик движения: ${systemState.motion ? 'ДВИЖЕНИЕ' : 'ПОКОЙ'}`);
             broadcastState();
         });
 
-        // Настраиваем пин света аналогичным образом
-        const lightSensor = new Gpio(PIN_LIGHT, {
+        lightSensor = new Gpio(PIN_LIGHT, {
             mode: Gpio.INPUT,
             pullUpDown: Gpio.PUD_DOWN
         });
@@ -107,29 +107,45 @@ const mqttClient = mqtt.connect(`mqtt://${MQTT_HOST}:1883`);
 
 mqttClient.on('connect', () => {
     console.log('[MQTT] Подключено к брокеру', MQTT_HOST);
+    
+    // Подписки для реле 4CH
     mqttClient.subscribe(`stat/${MQTT_TOPIC_SONOFF}/POWER1`);
     mqttClient.subscribe(`stat/${MQTT_TOPIC_SONOFF}/POWER2`);
     mqttClient.subscribe(`stat/${MQTT_TOPIC_SONOFF}/POWER3`);
-    mqttClient.subscribe(`stat/${MQTT_TOPIC_RGB}/POWER`);
-    mqttClient.subscribe(`stat/${MQTT_TOPIC_RGB}/RESULT`);
-    mqttClient.subscribe(`stat/${MQTT_TOPIC_LOCK}/POWER`);
+    
+    // Подписка для LED-ленты
+    mqttClient.subscribe(`tele/${MQTT_TOPIC_LED}/STATE`);
 });
 
 mqttClient.on('message', (topic, message) => {
     const msg = message.toString();
     let changed = false;
 
+    // Обработка 4CH
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER1`) { systemState.fan = (msg === 'ON'); changed = true; }
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER2`) { systemState.lamp1 = (msg === 'ON'); changed = true; }
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER3`) { systemState.lamp2 = (msg === 'ON'); changed = true; }
-    if (topic === `stat/${MQTT_TOPIC_RGB}/POWER`) { systemState.rgbPower = (msg === 'ON'); changed = true; }
-    if (topic === `stat/${MQTT_TOPIC_LOCK}/POWER`) { systemState.lock = (msg === 'ON'); changed = true; }
     
-    if (topic === `stat/${MQTT_TOPIC_RGB}/RESULT` && msg.includes('Color')) {
+    // Обработка LED-ленты
+    if (topic === `tele/${MQTT_TOPIC_LED}/STATE`) {
         try {
             const data = JSON.parse(msg);
-            if (data.Color) { systemState.rgbColor = '#' + data.Color; changed = true; }
-        } catch(e) {}
+            
+            // Обновляем статус питания
+            if (data.POWER !== undefined) {
+                systemState.rgbPower = (data.POWER === 'ON');
+                changed = true;
+            }
+            
+            // Обновляем цвет, если он есть в сообщении
+            if (data.Color) {
+                const newColor = data.Color.startsWith('#') ? data.Color : '#' + data.Color;
+                if (systemState.rgbColor !== newColor) {
+                    systemState.rgbColor = newColor;
+                    changed = true;
+                }
+            }
+        } catch (e) {}
     }
 
     if (changed) broadcastState();
@@ -236,11 +252,20 @@ async function connectEwelinkWebSocket(tokenData) {
             const params = msg.params;
             let changed = false;
 
+            // Датчик двери
             if (params.door !== undefined) { systemState.door = (params.door === 1 || params.door === 'on'); changed = true; }
             else if (params.contact !== undefined) { systemState.door = (params.contact === 1 || params.contact === 'on'); changed = true; }
 
+            // Датчик температуры
             if (params.temperature !== undefined) { systemState.temperature = params.temperature; changed = true; }
             else if (params.currentTemperature !== undefined) { systemState.temperature = params.currentTemperature; changed = true; }
+
+            // Датчик дыма (если придет из eWeLink)
+            if (params.smoke !== undefined) { systemState.smoke = params.smoke; changed = true; }
+
+            // Замок (если придет из eWeLink)
+            if (params.state !== undefined) { systemState.lock = (String(params.state).toUpperCase() === 'UNLOCK'); changed = true; }
+            else if (params.lock !== undefined) { systemState.lock = (params.lock === 1 || params.lock === 'on'); changed = true; }
 
             if (params.battery !== undefined) { systemState.battery = params.battery; changed = true; }
 
@@ -271,6 +296,7 @@ function handleChannelToggle(channelNumber, currentState) {
     mqttClient.publish(topic, payload);
 }
 
+// --- REST endpoints ---
 app.get('/api/state', (req, res) => res.json(systemState));
 app.get('/api/pi', (req, res) => {
     let tempC = null;
@@ -278,6 +304,7 @@ app.get('/api/pi', (req, res) => {
     res.json({ tempC, uptime: os.uptime(), memFree: os.freemem(), memTotal: os.totalmem() });
 });
 
+// --- WebSocket сервер ---
 wss.on('connection', (ws) => {
     ws.isAlive = true;
     ws.on('pong', () => { ws.isAlive = true; });
@@ -292,18 +319,27 @@ wss.on('connection', (ws) => {
                 case 'TOGGLE_LAMP_1': handleChannelToggle(2, systemState.lamp1); break;
                 case 'TOGGLE_LAMP_2': handleChannelToggle(3, systemState.lamp2); break;
                 case 'TOGGLE_FAN': handleChannelToggle(1, systemState.fan); break;
-                case 'TOGGLE_RGB': mqttClient.publish(`cmnd/${MQTT_TOPIC_RGB}/POWER`, systemState.rgbPower ? 'OFF' : 'ON'); break;
-                case 'SET_RGB_COLOR': 
-                    const hexColor = parsed.color.replace('#', '').toUpperCase();
-                    mqttClient.publish(`cmnd/${MQTT_TOPIC_RGB}/Color`, hexColor);
-                    mqttClient.publish(`cmnd/${MQTT_TOPIC_RGB}/POWER`, 'ON');
+                
+                // Управление LED-лентой
+                case 'TOGGLE_RGB': 
+                    const newState = systemState.rgbPower ? 'OFF' : 'ON';
+                    mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/POWER`, newState); 
                     break;
-                case 'TOGGLE_LOCK': mqttClient.publish(`cmnd/${MQTT_TOPIC_LOCK}/POWER`, systemState.lock ? 'OFF' : 'ON'); break;
+                case 'SET_RGB_COLOR': 
+                    if (!/^#[0-9a-fA-F]{6}$/.test(parsed.color || '')) {
+                        return sendTo(ws, { type: 'ERROR', message: 'bad color' });
+                    }
+                    mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/Color`, parsed.color);
+                    break;
+                
+                case 'TOGGLE_LOCK': 
+                    mqttClient.publish(`cmnd/smart_lock/POWER`, systemState.lock ? 'OFF' : 'ON'); 
+                    break;
                 case 'ALL_OFF': 
                     mqttClient.publish(`cmnd/${MQTT_TOPIC_SONOFF}/POWER1`, 'OFF');
                     mqttClient.publish(`cmnd/${MQTT_TOPIC_SONOFF}/POWER2`, 'OFF');
                     mqttClient.publish(`cmnd/${MQTT_TOPIC_SONOFF}/POWER3`, 'OFF');
-                    mqttClient.publish(`cmnd/${MQTT_TOPIC_RGB}/POWER`, 'OFF');
+                    mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/POWER`, 'OFF');
                     systemState.lamp1 = systemState.lamp2 = systemState.fan = systemState.rgbPower = false;
                     broadcastState();
                     break;
@@ -320,6 +356,7 @@ wss.on('connection', (ws) => {
     });
 });
 
+// --- Reaper для мертвых клиентов ---
 setInterval(() => {
     wss.clients.forEach((ws) => {
         if (ws.isAlive === false) return ws.terminate();
@@ -328,22 +365,23 @@ setInterval(() => {
     });
 }, 30000);
 
+// --- Запуск сервера ---
 server.listen(PORT, '0.0.0.0', () => {
     console.log(`[Server] IoT Dashboard запущен. Локально: http://localhost:${PORT}`);
     initGpio();
     generateLoginUrl(); 
 });
 
-// --- Очистка ---
-function cleanupGpio() {
+// --- Очистка при выключении ---
+function cleanup() {
+    console.log('\n[Server] Очистка ресурсов...');
     try {
-        const motionSensor = new Gpio(PIN_MOTION, { mode: Gpio.INPUT });
-        const lightSensor = new Gpio(PIN_LIGHT, { mode: Gpio.INPUT });
-        motionSensor.disableAlert();
-        lightSensor.disableAlert();
+        if (motionSensor) motionSensor.disableAlert();
+        if (lightSensor) lightSensor.disableAlert();
         console.log('[GPIO] Пины освобождены.');
     } catch (e) {}
+    process.exit(0);
 }
 
-process.on('SIGTERM', () => { cleanupGpio(); server.close(() => process.exit(0)); });
-process.on('SIGINT', () => { cleanupGpio(); process.exit(0); });
+process.on('SIGTERM', cleanup);
+process.on('SIGINT', cleanup);
