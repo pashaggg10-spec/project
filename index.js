@@ -26,6 +26,9 @@ const PORT = process.env.PORT || 3000;
 const DEVICE_ID_DOOR = '100187b85f';
 const DEVICE_ID_TEMP = 'a4801640db';
 
+// Переменная для хранения токена
+let globalEwelinkToken = '';
+
 // --- Конфигурация MQTT ---
 const MQTT_HOST = '192.168.15.138';
 const MQTT_TOPIC_SONOFF = 'sonoff4ch';
@@ -170,11 +173,12 @@ app.get('/oauth/callback', async (req, res) => {
         
         console.log('[eWeLink] Успешный вход! Токен получен.');
         
-        // Сохраняем токен в клиент, чтобы делать запросы
-        ewelinkClient.setBearerToken(tokenData.data.at);
+        // Сохраняем токен в глобальную переменную
+        globalEwelinkToken = tokenData.data.at;
+        const userApiKey = tokenData.data.user?.apikey || tokenData.data.userApiKey || '';
         
-        await connectEwelinkWebSocket(tokenData.data);
-        await fetchDevicesState(); // Запрашиваем текущее состояние
+        await connectEwelinkWebSocket(tokenData.data, userApiKey);
+        await fetchDevicesStateDirectly(); // Запрашиваем данные через fetch
 
         res.send('<h1>Успешно!</h1><p>Авторизация завершена.</p>');
 
@@ -185,7 +189,7 @@ app.get('/oauth/callback', async (req, res) => {
 });
 
 // --- WebSocket eWeLink (СЛУШАЕМ СОБЫТИЯ) ---
-async function connectEwelinkWebSocket(tokenData) {
+async function connectEwelinkWebSocket(tokenData, userApiKey) {
     const wsClient = new eWeLink.Ws({
         appId: EWELINK_APP_ID,
         appSecret: EWELINK_APP_SECRET,
@@ -196,49 +200,57 @@ async function connectEwelinkWebSocket(tokenData) {
         appId: EWELINK_APP_ID,
         at: tokenData.at,
         region: EWELINK_REGION,
-        userApiKey: tokenData.user?.apikey || tokenData.userApiKey || ''
+        userApiKey: userApiKey
     });
 
     console.log('[eWeLink] WebSocket подключен. Ждем событий...');
 
     ws.on('message', (data) => {
         let rawText = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
-        // console.log('[eWeLink RAW TEXT]:', rawText); // Закомментировал, чтобы не спамило, если хотите видеть - раскомментируйте
-
+        
         try {
             const msg = JSON.parse(rawText);
             if (msg.action === 'update' && msg.params) {
                 parseEwelinkParams(msg.params);
-            } else if (msg.error) {
-                console.log(`[eWeLink] Ошибка сервера: ${msg.error} - ${msg.reason || msg.msg || 'нет описания'}`);
             }
         } catch (e) {}
     });
 }
 
-// --- ЗАПРОС СОСТОЯНИЯ КОНКРЕТНЫХ УСТРОЙСТВ ---
-async function fetchDevicesState() {
+// --- ПРЯМОЙ ЗАПРОС СОСТОЯНИЯ УСТРОЙСТВ ЧЕРЕЗ FETCH ---
+async function fetchDevicesStateDirectly() {
     try {
-        console.log('[eWeLink] Запрашиваем состояние конкретных устройств...');
+        console.log('[eWeLink] Запрашиваем состояние датчиков напрямую через API...');
         
+        const headers = {
+            'Authorization': `Bearer ${globalEwelinkToken}`,
+            'Content-Type': 'application/json'
+        };
+
         // Запрос для датчика двери
-        const doorRes = await ewelinkClient.devices.get({ deviceid: DEVICE_ID_DOOR });
-        if (doorRes && doorRes.data) {
-            console.log('[eWeLink] Данные датчика двери получены:', doorRes.data);
-            parseEwelinkParams(doorRes.data.params);
+        const doorRes = await fetch(`https://eu-apia.coolkit.cc/v2/device/${DEVICE_ID_DOOR}`, { headers });
+        const doorData = await doorRes.json();
+        if (doorData && doorData.data) {
+            console.log('[eWeLink] Данные датчика двери:', doorData.data.params);
+            parseEwelinkParams(doorData.data.params);
+        } else {
+            console.log('[eWeLink] Не удалось получить данные двери:', doorData);
         }
 
         // Запрос для датчика температуры
-        const tempRes = await ewelinkClient.devices.get({ deviceid: DEVICE_ID_TEMP });
-        if (tempRes && tempRes.data) {
-            console.log('[eWeLink] Данные датчика температуры получены:', tempRes.data);
-            parseEwelinkParams(tempRes.data.params);
+        const tempRes = await fetch(`https://eu-apia.coolkit.cc/v2/device/${DEVICE_ID_TEMP}`, { headers });
+        const tempData = await tempRes.json();
+        if (tempData && tempData.data) {
+            console.log('[eWeLink] Данные датчика температуры:', tempData.data.params);
+            parseEwelinkParams(tempData.data.params);
+        } else {
+            console.log('[eWeLink] Не удалось получить данные температуры:', tempData);
         }
         
         broadcastState();
 
     } catch (err) {
-        console.error('[eWeLink] Не удалось запросить состояние (возможно, ограничение прав):', err.message);
+        console.error('[eWeLink] Ошибка прямого запроса:', err.message);
     }
 }
 
