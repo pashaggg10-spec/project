@@ -22,6 +22,10 @@ const wss = new WebSocketServer({ server });
 
 const PORT = process.env.PORT || 3000;
 
+// --- ID УСТРОЙСТВ EWeLink ---
+const DEVICE_ID_DOOR = '100187b85f';
+const DEVICE_ID_TEMP = 'a4801640db';
+
 // --- Конфигурация MQTT ---
 const MQTT_HOST = '192.168.15.138';
 const MQTT_TOPIC_SONOFF = 'sonoff4ch';
@@ -85,9 +89,9 @@ function initGpio() {
             console.log(`[GPIO] Датчик света: ${systemState.light ? 'СВЕТЛО' : 'ТЕМНО'}`);
             broadcastState();
         });
-        console.log('[GPIO] Датчики успешно инициализированы (alert)!');
+        console.log('[GPIO] Датчики успешно инициализированы!');
     } catch (err) {
-        console.error('[GPIO] Критическая ошибка инициализации:', err.message);
+        console.error('[GPIO] Критическая ошибка:', err.message);
     }
 }
 
@@ -105,11 +109,9 @@ mqttClient.on('connect', () => {
 mqttClient.on('message', (topic, message) => {
     const msg = message.toString();
     let changed = false;
-
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER1`) { systemState.fan = (msg === 'ON'); changed = true; }
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER2`) { systemState.lamp1 = (msg === 'ON'); changed = true; }
     if (topic === `stat/${MQTT_TOPIC_SONOFF}/POWER3`) { systemState.lamp2 = (msg === 'ON'); changed = true; }
-    
     if (topic === `tele/${MQTT_TOPIC_LED}/STATE`) {
         try {
             const data = JSON.parse(msg);
@@ -123,12 +125,10 @@ mqttClient.on('message', (topic, message) => {
     if (changed) broadcastState();
 });
 
-mqttClient.on('error', (err) => console.error('[MQTT] Ошибка:', err.message));
-
 // --- Авторизация eWeLink ---
 async function generateLoginUrl() {
     try {
-        console.log('\n⚠️ ТРЕБУЕТСЯ АВТОРИЗАЦИЯ eWeLink. Ссылка ниже:\n');
+        console.log('\n⚠️ ТРЕБУЕТСЯ АВТОРИЗАЦИЯ eWeLink. Ссылка:\n');
         const loginUrl = await ewelinkClient.oauth.createLoginUrl({
             redirectUrl: EWELINK_REDIRECT_URL,
             grantType: 'authorization_code',
@@ -142,7 +142,7 @@ async function generateLoginUrl() {
 
 app.get('/oauth/callback', async (req, res) => {
     const { code } = req.query;
-    if (!code) return res.status(400).send('Ошибка: код авторизации не получен.');
+    if (!code) return res.status(400).send('Ошибка: нет кода.');
 
     try {
         const body = {
@@ -166,19 +166,25 @@ app.get('/oauth/callback', async (req, res) => {
         });
 
         const tokenData = await response.json();
-        if (tokenData.error !== 0) throw new Error(`Ошибка API eWeLink: ${JSON.stringify(tokenData)}`);
+        if (tokenData.error !== 0) throw new Error(`Ошибка API: ${JSON.stringify(tokenData)}`);
         
         console.log('[eWeLink] Успешный вход! Токен получен.');
+        
+        // Сохраняем токен в клиент, чтобы делать запросы
+        ewelinkClient.setBearerToken(tokenData.data.at);
+        
         await connectEwelinkWebSocket(tokenData.data);
-        res.send('<h1>Успешно!</h1><p>Авторизация eWeLink завершена. Закройте вкладку.</p>');
+        await fetchDevicesState(); // Запрашиваем текущее состояние
+
+        res.send('<h1>Успешно!</h1><p>Авторизация завершена.</p>');
 
     } catch (error) {
-        console.error('[eWeLink] Ошибка при получении токена:', error.message);
-        res.status(500).send('Ошибка авторизации. Смотрите консоль.');
+        console.error('[eWeLink] Ошибка токена:', error.message);
+        res.status(500).send('Ошибка авторизации.');
     }
 });
 
-// --- WebSocket eWeLink (ТОЛЬКО СЛУШАЕМ СОБЫТИЯ) ---
+// --- WebSocket eWeLink (СЛУШАЕМ СОБЫТИЯ) ---
 async function connectEwelinkWebSocket(tokenData) {
     const wsClient = new eWeLink.Ws({
         appId: EWELINK_APP_ID,
@@ -193,35 +199,47 @@ async function connectEwelinkWebSocket(tokenData) {
         userApiKey: tokenData.user?.apikey || tokenData.userApiKey || ''
     });
 
-    console.log('[eWeLink] WebSocket подключен. Ожидание событий (ошибка 403 от eWeLink - это норма для бесплатных приложений)...');
+    console.log('[eWeLink] WebSocket подключен. Ждем событий...');
 
-    // Слушаем изменения в реальном времени
     ws.on('message', (data) => {
-        // Расшифровываем Buffer в читаемый текст для отладки
-        let rawText = '';
-        if (Buffer.isBuffer(data)) {
-            rawText = data.toString('utf8');
-        } else {
-            rawText = String(data);
-        }
-        
-        console.log('[eWeLink RAW TEXT]:', rawText);
+        let rawText = Buffer.isBuffer(data) ? data.toString('utf8') : String(data);
+        // console.log('[eWeLink RAW TEXT]:', rawText); // Закомментировал, чтобы не спамило, если хотите видеть - раскомментируйте
 
         try {
             const msg = JSON.parse(rawText);
-            
-            // Если пришло обновление от устройства
             if (msg.action === 'update' && msg.params) {
                 parseEwelinkParams(msg.params);
-            } 
-            // Если пришла ошибка (например, 403)
-            else if (msg.error) {
-                console.log(`[eWeLink] Сервер eWeLink вернул ошибку ${msg.error}: ${msg.msg || 'Нет описания'}`);
+            } else if (msg.error) {
+                console.log(`[eWeLink] Ошибка сервера: ${msg.error} - ${msg.reason || msg.msg || 'нет описания'}`);
             }
-        } catch (e) {
-            // Если пришел не JSON, просто игнорируем
-        }
+        } catch (e) {}
     });
+}
+
+// --- ЗАПРОС СОСТОЯНИЯ КОНКРЕТНЫХ УСТРОЙСТВ ---
+async function fetchDevicesState() {
+    try {
+        console.log('[eWeLink] Запрашиваем состояние конкретных устройств...');
+        
+        // Запрос для датчика двери
+        const doorRes = await ewelinkClient.devices.get({ deviceid: DEVICE_ID_DOOR });
+        if (doorRes && doorRes.data) {
+            console.log('[eWeLink] Данные датчика двери получены:', doorRes.data);
+            parseEwelinkParams(doorRes.data.params);
+        }
+
+        // Запрос для датчика температуры
+        const tempRes = await ewelinkClient.devices.get({ deviceid: DEVICE_ID_TEMP });
+        if (tempRes && tempRes.data) {
+            console.log('[eWeLink] Данные датчика температуры получены:', tempRes.data);
+            parseEwelinkParams(tempRes.data.params);
+        }
+        
+        broadcastState();
+
+    } catch (err) {
+        console.error('[eWeLink] Не удалось запросить состояние (возможно, ограничение прав):', err.message);
+    }
 }
 
 // Функция для разбора параметров от eWeLink
@@ -230,15 +248,9 @@ function parseEwelinkParams(params) {
 
     if (params.door !== undefined) { systemState.door = (params.door === 1 || params.door === 'on'); changed = true; }
     else if (params.contact !== undefined) { systemState.door = (params.contact === 1 || params.contact === 'on'); changed = true; }
-    else if (params.switch !== undefined) { systemState.door = (params.switch === 'on'); changed = true; }
 
     if (params.temperature !== undefined) { systemState.temperature = params.temperature; changed = true; }
     else if (params.currentTemperature !== undefined) { systemState.temperature = params.currentTemperature; changed = true; }
-
-    if (params.smoke !== undefined) { systemState.smoke = params.smoke; changed = true; }
-
-    if (params.state !== undefined) { systemState.lock = (String(params.state).toUpperCase() === 'UNLOCK'); changed = true; }
-    else if (params.lock !== undefined) { systemState.lock = (params.lock === 1 || params.lock === 'on'); changed = true; }
 
     if (params.battery !== undefined) { systemState.battery = params.battery; changed = true; }
 
@@ -257,9 +269,7 @@ function broadcastState() {
     });
 }
 
-function sendTo(ws, msg) {
-    if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
-}
+function sendTo(ws, msg) { if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg)); }
 
 function handleChannelToggle(channelNumber, currentState) {
     const topic = `cmnd/${MQTT_TOPIC_SONOFF}/POWER${channelNumber}`;
@@ -289,19 +299,11 @@ wss.on('connection', (ws) => {
                 case 'TOGGLE_LAMP_1': handleChannelToggle(2, systemState.lamp1); break;
                 case 'TOGGLE_LAMP_2': handleChannelToggle(3, systemState.lamp2); break;
                 case 'TOGGLE_FAN': handleChannelToggle(1, systemState.fan); break;
-                
-                case 'TOGGLE_RGB': 
-                    mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/POWER`, systemState.rgbPower ? 'OFF' : 'ON'); 
-                    break;
+                case 'TOGGLE_RGB': mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/POWER`, systemState.rgbPower ? 'OFF' : 'ON'); break;
                 case 'SET_RGB_COLOR': 
-                    if (/^#[0-9a-fA-F]{6}$/.test(parsed.color || '')) {
-                        mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/Color`, parsed.color);
-                    }
+                    if (/^#[0-9a-fA-F]{6}$/.test(parsed.color || '')) mqttClient.publish(`cmnd/${MQTT_TOPIC_LED}/Color`, parsed.color);
                     break;
-                
-                case 'TOGGLE_LOCK': 
-                    mqttClient.publish(`cmnd/smart_lock/POWER`, systemState.lock ? 'OFF' : 'ON'); 
-                    break;
+                case 'TOGGLE_LOCK': mqttClient.publish(`cmnd/smart_lock/POWER`, systemState.lock ? 'OFF' : 'ON'); break;
                 case 'ALL_OFF': 
                     mqttClient.publish(`cmnd/${MQTT_TOPIC_SONOFF}/POWER1`, 'OFF');
                     mqttClient.publish(`cmnd/${MQTT_TOPIC_SONOFF}/POWER2`, 'OFF');
@@ -317,9 +319,7 @@ wss.on('connection', (ws) => {
                     break;
                 case 'PING': sendTo(ws, { type: 'PONG', t: Date.now() }); break;
             }
-        } catch (err) {
-            sendTo(ws, { type: 'ERROR', message: err.message });
-        }
+        } catch (err) { sendTo(ws, { type: 'ERROR', message: err.message }); }
     });
 });
 
@@ -338,7 +338,6 @@ server.listen(PORT, '0.0.0.0', () => {
 });
 
 function cleanup() {
-    console.log('\n[Server] Очистка ресурсов...');
     try {
         if (motionSensor) motionSensor.disableAlert();
         if (lightSensor) lightSensor.disableAlert();
