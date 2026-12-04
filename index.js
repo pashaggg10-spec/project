@@ -178,7 +178,7 @@ app.get('/oauth/callback', async (req, res) => {
     }
 });
 
-// --- WebSocket eWeLink и ЗАПРОС УСТРОЙСТВ ---
+// --- WebSocket eWeLink (ТОЛЬКО СЛУШАЕМ СОБЫТИЯ) ---
 async function connectEwelinkWebSocket(tokenData) {
     const wsClient = new eWeLink.Ws({
         appId: EWELINK_APP_ID,
@@ -186,7 +186,6 @@ async function connectEwelinkWebSocket(tokenData) {
         region: EWELINK_REGION
     });
 
-    // Передаем токен и apikey напрямую
     const ws = await wsClient.Connect.create({
         appId: EWELINK_APP_ID,
         at: tokenData.at,
@@ -194,31 +193,33 @@ async function connectEwelinkWebSocket(tokenData) {
         userApiKey: tokenData.user?.apikey || tokenData.userApiKey || ''
     });
 
-    console.log('[eWeLink] WebSocket подключен. Запрашиваем текущее состояние датчиков...');
-
-    // Пытаемся запросить список устройств через встроенный метод библиотеки
-    // Если метод не сработает, мы просто пропустим этот шаг, и данные придут через WebSocket
-    try {
-        // В некоторых версиях библиотеки метод называется devices.get() или getDevices()
-        const devices = await ewelinkClient.devices.get(); 
-        if (devices && devices.data && devices.data.devices) {
-            devices.data.devices.forEach(device => {
-                parseEwelinkParams(device.params);
-            });
-            broadcastState();
-        }
-    } catch (err) {
-        console.log('[eWeLink] Не удалось запросить список устройств при старте (это нормально, ждем событий от WebSocket):', err.message);
-    }
+    console.log('[eWeLink] WebSocket подключен. Ожидание событий (ошибка 403 от eWeLink - это норма для бесплатных приложений)...');
 
     // Слушаем изменения в реальном времени
     ws.on('message', (data) => {
-        // Сырые данные для отладки
-        console.log('[eWeLink RAW]:', data);
+        // Расшифровываем Buffer в читаемый текст для отладки
+        let rawText = '';
+        if (Buffer.isBuffer(data)) {
+            rawText = data.toString('utf8');
+        } else {
+            rawText = String(data);
+        }
+        
+        console.log('[eWeLink RAW TEXT]:', rawText);
 
-        const msg = JSON.parse(data);
-        if (msg.action === 'update' && msg.params) {
-            parseEwelinkParams(msg.params);
+        try {
+            const msg = JSON.parse(rawText);
+            
+            // Если пришло обновление от устройства
+            if (msg.action === 'update' && msg.params) {
+                parseEwelinkParams(msg.params);
+            } 
+            // Если пришла ошибка (например, 403)
+            else if (msg.error) {
+                console.log(`[eWeLink] Сервер eWeLink вернул ошибку ${msg.error}: ${msg.msg || 'Нет описания'}`);
+            }
+        } catch (e) {
+            // Если пришел не JSON, просто игнорируем
         }
     });
 }
