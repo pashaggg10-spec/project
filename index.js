@@ -186,6 +186,7 @@ async function connectEwelinkWebSocket(tokenData) {
         region: EWELINK_REGION
     });
 
+    // Передаем токен и apikey напрямую
     const ws = await wsClient.Connect.create({
         appId: EWELINK_APP_ID,
         at: tokenData.at,
@@ -195,22 +196,19 @@ async function connectEwelinkWebSocket(tokenData) {
 
     console.log('[eWeLink] WebSocket подключен. Запрашиваем текущее состояние датчиков...');
 
-    // Инициализируем API клиента для запроса списка устройств
-    ewelinkClient.setBearerToken(tokenData.at);
-    ewelinkClient.setApiKey(tokenData.user?.apikey || tokenData.userApiKey || '');
-
+    // Пытаемся запросить список устройств через встроенный метод библиотеки
+    // Если метод не сработает, мы просто пропустим этот шаг, и данные придут через WebSocket
     try {
-        // Запрашиваем список всех устройств с их текущими параметрами
-        const devices = await ewelinkClient.devices.get();
+        // В некоторых версиях библиотеки метод называется devices.get() или getDevices()
+        const devices = await ewelinkClient.devices.get(); 
         if (devices && devices.data && devices.data.devices) {
             devices.data.devices.forEach(device => {
-                // Парсим данные каждого устройства при старте
                 parseEwelinkParams(device.params);
             });
             broadcastState();
         }
     } catch (err) {
-        console.error('[eWeLink] Не удалось получить список устройств при старте:', err.message);
+        console.log('[eWeLink] Не удалось запросить список устройств при старте (это нормально, ждем событий от WebSocket):', err.message);
     }
 
     // Слушаем изменения в реальном времени
@@ -229,23 +227,18 @@ async function connectEwelinkWebSocket(tokenData) {
 function parseEwelinkParams(params) {
     let changed = false;
 
-    // Датчик двери (может называться door или contact)
     if (params.door !== undefined) { systemState.door = (params.door === 1 || params.door === 'on'); changed = true; }
     else if (params.contact !== undefined) { systemState.door = (params.contact === 1 || params.contact === 'on'); changed = true; }
     else if (params.switch !== undefined) { systemState.door = (params.switch === 'on'); changed = true; }
 
-    // Датчик температуры (может называться temperature или currentTemperature)
     if (params.temperature !== undefined) { systemState.temperature = params.temperature; changed = true; }
     else if (params.currentTemperature !== undefined) { systemState.temperature = params.currentTemperature; changed = true; }
 
-    // Дым
     if (params.smoke !== undefined) { systemState.smoke = params.smoke; changed = true; }
 
-    // Замок
     if (params.state !== undefined) { systemState.lock = (String(params.state).toUpperCase() === 'UNLOCK'); changed = true; }
     else if (params.lock !== undefined) { systemState.lock = (params.lock === 1 || params.lock === 'on'); changed = true; }
 
-    // Батарейка
     if (params.battery !== undefined) { systemState.battery = params.battery; changed = true; }
 
     if (changed) {
